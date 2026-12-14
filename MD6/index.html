@@ -1389,6 +1389,7 @@ export default function App() {
             iframe.className = "absolute inset-0 w-full h-full border-none hidden bg-white";
             iframe.sandbox = "allow-scripts allow-forms allow-modals allow-downloads allow-same-origin allow-popups allow-popups-to-escape-sandbox";
             iframe.srcdoc = injectStorageShim(id, getAppHtml(app));
+            appFrames.add(iframe);
             iframeManager.appendChild(iframe);
         }
       }
@@ -1410,7 +1411,11 @@ export default function App() {
     function closeTab(id) {
       openAppIds = openAppIds.filter(oid => oid !== id);
       const iframe = document.getElementById(`iframe-${id}`);
-      if (iframe) iframe.remove();
+      if (iframe) {
+        appFrames.delete(iframe);
+        if (appPiP?.iframe === iframe) appPiP.window.close();
+        iframe.remove();
+      }
 
       if (activeTabId === id) {
         const nextTabId = openAppIds.length > 0 ? openAppIds[openAppIds.length-1] : 'home';
@@ -1431,9 +1436,41 @@ export default function App() {
       }
     }
 
+    const appFrames = new WeakSet();
+    let appPiP = null;
+
+    async function requestAppPiP(source, options) {
+      const iframe = source?.defaultView?.frameElement;
+      const isCurrent = () => appFrames.has(iframe) && iframe.parentNode === iframeManager
+        && iframe.contentDocument === source;
+      if (!isCurrent()) {
+        throw new DOMException('管理中のアプリから呼び出してください。', 'SecurityError');
+      }
+      if (window !== window.top || !window.documentPictureInPicture?.requestWindow) {
+        throw new DOMException('この環境では Document PiP を利用できません。', 'NotSupportedError');
+      }
+
+      // クリックのユーザー操作が有効なうちに、親ページで直接要求する。
+      const pip = await window.documentPictureInPicture.requestWindow(options);
+      if (!isCurrent() || pip.closed) {
+        pip.close();
+        throw new DOMException('アプリまたは小窓が閉じられました。', 'AbortError');
+      }
+      const session = { iframe, window: pip };
+      appPiP = session;
+      pip.addEventListener('pagehide', () => {
+        if (appPiP === session) appPiP = null;
+      }, { once: true });
+      return pip;
+    }
+
     function injectStorageShim(appId, html) {
       const shim = `<script>
         (function() {
+          const source = document;
+          window.webAppHubPiP = {
+            requestWindow: (options) => window.parent.requestAppPiP(source, options)
+          };
           const appId = "${appId}";
           const prefix = "webapp_hub_scoped_" + appId + "_";
           const originalLS = window.localStorage;
